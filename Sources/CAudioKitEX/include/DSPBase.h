@@ -17,7 +17,8 @@ AUInternalRenderBlock internalRenderBlockDSP(DSPRef pDSP);
 size_t inputBusCountDSP(DSPRef pDSP);
 bool canProcessInPlaceDSP(DSPRef pDSP);
 
-void setBufferDSP(DSPRef pDSP, AudioBufferList* buffer, size_t busIndex);
+/// Register the borrowed input storage and its capacity in frames for this bus.
+void setBufferDSP(DSPRef pDSP, AudioBufferList* buffer, size_t busIndex, AUAudioFrameCount frameCapacity);
 void allocateRenderResourcesDSP(DSPRef pDSP, uint32_t channelCount, double sampleRate);
 void deallocateRenderResourcesDSP(DSPRef pDSP);
 void resetDSP(DSPRef pDSP);
@@ -84,6 +85,8 @@ struct DSPBase {
 private:
 
     std::vector<AudioBufferList*> internalBufferLists;
+    static_assert(ATOMIC_INT_LOCK_FREE == 2, "Render state must be lock-free");
+    std::atomic<unsigned> playback{started};
     
 protected:
 
@@ -99,15 +102,22 @@ protected:
     
     class ParameterRamper* parameters[maxParameters];
 
-    std::vector<AudioBufferList*> inputBufferLists;
+    // The most recent pull can request more frames than the source supplies.
+    struct InputBuffer {
+        AudioBufferList* buffer = nullptr;
+        AUAudioFrameCount frameCapacity = 0;
+        AUAudioFrameCount requestedFrameCount = 0;
+        OSStatus pullStatus = noErr;
+    };
+    std::vector<InputBuffer> inputBufferLists;
     AudioBufferList* outputBufferList = nullptr;
 
     inline float& inputSample(int channel, AUAudioFrameCount frame) {
-        return ((float *)inputBufferLists[0]->mBuffers[channel].mData)[frame];
+        return ((float *)inputBufferLists[0].buffer->mBuffers[channel].mData)[frame];
     }
 
     inline float& input2Sample(int channel, AUAudioFrameCount frame) {
-        return ((float *)inputBufferLists[1]->mBuffers[channel].mData)[frame];
+        return ((float *)inputBufferLists[1].buffer->mBuffers[channel].mData)[frame];
     }
 
     inline float& outputSample(int channel, AUAudioFrameCount frame) {
@@ -120,6 +130,16 @@ protected:
 
     void cloneFirstChannel(FrameRange range);
 
+    static constexpr unsigned started = 1;
+    static constexpr unsigned resetPending = 2;
+
+    void requestReset() { playback.fetch_or(resetPending); }
+
+    /// Handle resetPending before sizing. Bypassed kernels need the full output frame count.
+    virtual AUAudioFrameCount prepareInput(AUAudioFrameCount outputFrames, double sampleTime, unsigned state) {
+        return outputFrames;
+    }
+
 public:
     
     DSPBase(int inputBusCount=1, bool canProcessInPlace=false);
@@ -131,12 +151,15 @@ public:
 
     const bool bCanProcessInPlace;
 
-    std::atomic<bool> isStarted{true};
-    
-    void setBuffer(AudioBufferList* buffer, size_t busIndex);
-    size_t getInputBusCount() const { return inputBufferLists.size(); }
+    void setBypassed(bool bypass) {
+        if (bypass) playback.fetch_and(~started);
+        else playback.fetch_or(started);
+    }
 
-    virtual AUAudioFrameCount framesToPull(AUAudioFrameCount requestedOutputFrameCount) { return requestedOutputFrameCount; };
+    bool isStarted() const { return playback.load() & started; }
+    
+    void setBuffer(AudioBufferList* buffer, size_t busIndex, AUAudioFrameCount frameCapacity);
+    size_t getInputBusCount() const { return inputBufferLists.size(); }
 
     /// Render function.
     virtual void process(FrameRange range) = 0;
@@ -220,15 +243,21 @@ public:
     
 private:
 
+    unsigned takePlaybackState() {
+        const auto state = playback.load();
+        // A start or stop may have raced the load. Use the snapshot that consumed the reset.
+        return (state & resetPending) ? playback.fetch_and(~resetPending) : state;
+    }
+
     /**
      Handles the event list processing and rendering loop. Should be called from AU renderBlock
      From Apple Example code
      */
     void processWithEvents(AudioTimeStamp const *timestamp,
                            AUAudioFrameCount frameCount,
-                           AURenderEvent const *events);
+                           AURenderEvent const *events, bool processInput);
 
-    void processOrBypass(AUAudioFrameCount frameCount, AUAudioFrameCount bufferOffset);
+    void processOrBypass(AUAudioFrameCount frameCount, AUAudioFrameCount bufferOffset, bool processInput);
     
     void handleOneEvent(AURenderEvent const *event);
     

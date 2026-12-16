@@ -26,3 +26,12 @@ See the [AudioKit Cookbook](https://github.com/AudioKit/Cookbook/) for examples.
 
 Install with Swift Package Manager.
 
+## Migrating custom DSP kernels
+
+Rebuild all C++ consumers together. The layout and virtual methods of `DSPBase` have changed.
+
+- Replace `framesToPull` with `prepareInput(outputFrames, sampleTime, state)` and return the input frame count. The sample time is the original Core Audio timestamp in frames.
+- All kernels use the playback state captured at render entry. Bypass changes during a pull or an event take effect on the next render. Parameter and MIDI events still run at their scheduled sample positions.
+- Use `state & started` when sizing input. Bypass needs the full output frame count. If your kernel defers a reset with `requestReset()`, handle `state & resetPending` before sizing, including during bypass. Use `isStarted()` and `setBypassed()` for independent playback access.
+- Pass the allocated frame capacity as the final argument to `setBufferDSP` or `setBuffer`. A kernel requesting a variable number of frames must limit the request to its allocated input capacity. In-place kernels still request the output frame count.
+- Use `inputBufferLists[bus].buffer` for the borrowed buffer. After a pull, `requestedFrameCount` and `pullStatus` describe that operation. They do not measure frames supplied or indicate a fresh pull when no pull block ran.

@@ -20,9 +20,9 @@ bool canProcessInPlaceDSP(DSPRef pDSP)
     return pDSP->bCanProcessInPlace;
 }
 
-void setBufferDSP(DSPRef pDSP, AudioBufferList* buffer, size_t busIndex)
+void setBufferDSP(DSPRef pDSP, AudioBufferList* buffer, size_t busIndex, AUAudioFrameCount frameCapacity)
 {
-    pDSP->setBuffer(buffer, busIndex);
+    pDSP->setBuffer(buffer, busIndex, frameCapacity);
 }
 
 void allocateRenderResourcesDSP(DSPRef pDSP, uint32_t channelCount, double sampleRate)
@@ -52,12 +52,12 @@ AUValue getParameterValueDSP(DSPRef pDSP, AUParameterAddress address)
 
 void setBypassDSP(DSPRef pDSP, bool bypass)
 {
-    pDSP->isStarted = !bypass;
+    pDSP->setBypassed(bypass);
 }
 
 bool getBypassDSP(DSPRef pDSP)
 {
-    return !pDSP->isStarted;
+    return !pDSP->isStarted();
 }
 
 void setWavetableDSP(DSPRef pDSP, const float* table, size_t length, int index)
@@ -79,12 +79,15 @@ DSPBase::DSPBase(int inputBusCount, bool canProcessInPlace)
     std::fill(parameters, parameters+maxParameters, nullptr);
 }
 
-void DSPBase::setBuffer(AudioBufferList* buffer, size_t busIndex)
+void DSPBase::setBuffer(AudioBufferList* buffer, size_t busIndex, AUAudioFrameCount frameCapacity)
 {
     if (internalBufferLists.size() <= busIndex) {
         internalBufferLists.resize(busIndex + 1);
     }
     internalBufferLists[busIndex] = buffer;
+    if (busIndex < inputBufferLists.size()) {
+        inputBufferLists[busIndex].frameCapacity = frameCapacity;
+    }
 }
 
 AUInternalRenderBlock DSPBase::internalRenderBlock()
@@ -101,36 +104,32 @@ AUInternalRenderBlock DSPBase::internalRenderBlock()
 
         assert( (outputBusNumber == 0) && "We don't yet support multiple output busses" );
 
-        AUAudioFrameCount inputFrameCount = framesToPull(frameCount);
-
-        assert( !(bCanProcessInPlace && (inputFrameCount != frameCount)) && "Can't process in place when inputFrameCount differs from frameCount" );
+        const auto state = takePlaybackState();
+        const auto inputFrameCount = prepareInput(frameCount, timestamp->mSampleTime, state);
+        assert((!bCanProcessInPlace || inputFrameCount == frameCount) &&
+               "In-place processing requires equal input and output frame counts");
 
         if (pullInputBlock) {
-            if (bCanProcessInPlace && (inputBufferLists.size() == 1)) {
-                // pull input directly to output buffer
-                inputBufferLists[0] = outputData;
-                AudioUnitRenderActionFlags inputFlags = 0;
-                pullInputBlock(&inputFlags, timestamp, frameCount, 0, inputBufferLists[0]);
-            }
-            else {
-                // pull input to internal buffer
-                for (size_t i = 0; i < inputBufferLists.size(); i++) {
-                    inputBufferLists[i] = internalBufferLists[i];
-                    
-                    UInt32 byteSize = inputFrameCount * sizeof(float);
-                    for (UInt32 ch = 0; ch < inputBufferLists[i]->mNumberBuffers; ch++) {
-                        inputBufferLists[i]->mBuffers[ch].mDataByteSize = byteSize;
+            const bool inPlace = bCanProcessInPlace && inputBufferLists.size() == 1;
+            for (size_t i = 0; i < inputBufferLists.size(); ++i) {
+                auto& input = inputBufferLists[i];
+                input.buffer = inPlace ? outputData : internalBufferLists[i];
+                input.requestedFrameCount = inPlace ? frameCount : inputFrameCount;
+                if (!inPlace) {
+                    const UInt32 byteSize = input.requestedFrameCount * sizeof(float);
+                    for (UInt32 ch = 0; ch < input.buffer->mNumberBuffers; ++ch) {
+                        input.buffer->mBuffers[ch].mDataByteSize = byteSize;
                     }
-                    
-                    AudioUnitRenderActionFlags inputFlags = 0;
-                    pullInputBlock(&inputFlags, timestamp, inputFrameCount, i, inputBufferLists[i]);
                 }
+
+                AudioUnitRenderActionFlags inputFlags = 0;
+                input.pullStatus = pullInputBlock(&inputFlags, timestamp, input.requestedFrameCount, i, input.buffer);
             }
         }
-        
+
         outputBufferList = outputData;
         
-        processWithEvents(timestamp, frameCount, realtimeEventListHead);
+        processWithEvents(timestamp, frameCount, realtimeEventListHead, state & started);
         
         return noErr;
     };
@@ -178,7 +177,7 @@ void DSPBase::deinit()
 DSPBase::~DSPBase() {}
 
 void DSPBase::processWithEvents(AudioTimeStamp const *timestamp, AUAudioFrameCount frameCount,
-                                  AURenderEvent const *events)
+                                AURenderEvent const *events, bool processInput)
 {
     now = timestamp->mSampleTime;
 
@@ -198,7 +197,7 @@ void DSPBase::processWithEvents(AudioTimeStamp const *timestamp, AUAudioFrameCou
         // If there are no more events, we can process the entire remaining segment and exit.
         if (event == nullptr) {
             AUAudioFrameCount const bufferOffset = frameCount - framesRemaining;
-            processOrBypass(framesRemaining, bufferOffset);
+            processOrBypass(framesRemaining, bufferOffset, processInput);
             break;
         }
 
@@ -210,7 +209,7 @@ void DSPBase::processWithEvents(AudioTimeStamp const *timestamp, AUAudioFrameCou
         // Compute everything before the next event.
         if (framesThisSegment > 0) {
             AUAudioFrameCount const bufferOffset = frameCount - framesRemaining;
-            processOrBypass(framesThisSegment, bufferOffset);
+            processOrBypass(framesThisSegment, bufferOffset, processInput);
 
             // Advance frames.
             framesRemaining -= framesThisSegment;
@@ -221,9 +220,9 @@ void DSPBase::processWithEvents(AudioTimeStamp const *timestamp, AUAudioFrameCou
     }
 }
 
-void DSPBase::processOrBypass(AUAudioFrameCount frameCount, AUAudioFrameCount bufferOffset) {
+void DSPBase::processOrBypass(AUAudioFrameCount frameCount, AUAudioFrameCount bufferOffset, bool processInput) {
 
-    if (isStarted) {
+    if (processInput) {
         process(FrameRange{bufferOffset, frameCount});
     } else {
 
@@ -233,7 +232,7 @@ void DSPBase::processOrBypass(AUAudioFrameCount frameCount, AUAudioFrameCount bu
         // Copy input to output.
         if (inputBufferLists.size() and !bCanProcessInPlace) {
             for (int channel=0; channel< channelCount; ++channel) {
-                auto input = (const float *)inputBufferLists[0]->mBuffers[channel].mData + bufferOffset;
+                auto input = (const float *)inputBufferLists[0].buffer->mBuffers[channel].mData + bufferOffset;
                 auto output = (float *)outputBufferList->mBuffers[channel].mData + bufferOffset;
                 std::copy(input, input+frameCount, output);
             }
