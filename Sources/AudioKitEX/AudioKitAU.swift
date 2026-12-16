@@ -31,7 +31,7 @@ open class AudioKitAU: AUAudioUnit {
             if !canProcessInPlace || inputBusArray.count > 1 {
                 for i in inputBusArray.indices {
                     if let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: maximumFramesToRender) {
-                        setBufferDSP(dsp, buffer.mutableAudioBufferList, i)
+                        setBufferDSP(dsp, buffer.mutableAudioBufferList, i, buffer.frameCapacity)
                         internalBuffers.append(buffer)
                     }
                 }
