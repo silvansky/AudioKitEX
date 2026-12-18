@@ -14,4 +14,6 @@ extern const char *const akShortPullTestDSPCode;
 extern const char *const akNoInputTestDSPCode;
 extern const char *const akInPlaceMixerTestDSPCode;
 
+extern const char *const akVariableInputTestDSPCode;
+
 CF_EXTERN_C_END

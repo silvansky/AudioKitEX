@@ -257,4 +257,96 @@ class FramesToPullTests: XCTestCase {
         try au.allocateRenderResources()
         XCTAssertTrue(au.renderResourcesAllocated)
     }
+
+    func testVariableInputUsesBoundedConsecutivePullsOnBothBuses() throws {
+        let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
+        let output = buffer(au, frames: 300, value: -1)
+        let borrowed = buffer(au, frames: maximumFrames, value: -1)
+        var times = [[Double](), [Double]()]
+        var hosts = [[UInt64](), [UInt64]()]
+        var counts = [[AUAudioFrameCount](), [AUAudioFrameCount]()]
+        var timestamp = AudioTimeStamp()
+        timestamp.mFlags = [.sampleTimeValid, .hostTimeValid]
+        timestamp.mSampleTime = 100
+        timestamp.mHostTime = 1000
+        var flags = AudioUnitRenderActionFlags()
+        let pull: AURenderPullInputBlock = { _, time, count, bus, data in
+            times[bus].append(time.pointee.mSampleTime)
+            hosts[bus].append(time.pointee.mHostTime)
+            counts[bus].append(count)
+            let buffers = UnsafeMutableAudioBufferListPointer(data)
+            for channel in buffers.indices {
+                XCTAssertEqual(buffers[channel].mDataByteSize, count * 4)
+                let samples = borrowed.floatChannelData![channel]
+                samples.update(repeating: Float(times[bus].count + 10 * bus + 100 * channel), count: Int(count))
+                buffers[channel].mData = UnsafeMutableRawPointer(samples)
+            }
+            return noErr
+        }
+
+        for block in 0 ..< 2 {
+            XCTAssertEqual(au.internalRenderBlock(&flags, &timestamp, 300, 0, output.mutableAudioBufferList, nil, pull), noErr)
+            let channels = output.floatChannelData!
+            XCTAssertEqual(channels[0][0], 600)
+            XCTAssertEqual(channels[1][255], Float(112 + 4 * block))
+            XCTAssertEqual(channels[1][256], Float(114 + 4 * block))
+            timestamp.mSampleTime += 300
+            timestamp.mHostTime += 1_000_000
+        }
+        let offset = AVAudioTime.hostTime(forSeconds: 256 / output.format.sampleRate)
+        for bus in 0 ..< 2 {
+            XCTAssertEqual(counts[bus], [512, 88, 512, 88])
+            XCTAssertEqual(times[bus], [100, 612, 700, 1212])
+            XCTAssertEqual(hosts[bus], [1000, 1000 + offset, 1_001_000, 1_001_000 + offset])
+        }
+    }
+
+    func testVariableInputReanchorsAfterResetSeekAndMissingSampleTime() throws {
+        let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
+        let output = buffer(au, frames: 100, value: -1)
+        var times = [Double]()
+        var flags = AudioUnitRenderActionFlags()
+        var timestamp = AudioTimeStamp()
+        timestamp.mFlags = .sampleTimeValid
+        for start: Double? in [0, 100, 200, 300, 400, 900, nil, 1100] {
+            timestamp.mSampleTime = start ?? 0
+            timestamp.mFlags = start == nil ? [] : .sampleTimeValid
+            au.shouldBypassEffect = start == 100
+            let result = au.internalRenderBlock(&flags, &timestamp, 100, 0, output.mutableAudioBufferList, nil) { flags, time, _, bus, _ in
+                if bus == 0 {
+                    times.append(time.pointee.mSampleTime)
+                    if times.count == 3 { au.reset() }
+                }
+                flags.pointee.insert(.unitRenderAction_OutputIsSilence)
+                return noErr
+            }
+            XCTAssertEqual(result, noErr)
+        }
+        XCTAssertEqual(times, [0, 200, 300, 300, 500, 900, 0, 1100])
+    }
+
+    func testVariableInputSilencesOnlyInvalidChunks() throws {
+        let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
+        let output = buffer(au, frames: 512, value: -1)
+        var timestamp = AudioTimeStamp()
+        timestamp.mFlags = .sampleTimeValid
+        var flags = AudioUnitRenderActionFlags()
+        let result = au.internalRenderBlock(&flags, &timestamp, 512, 0, output.mutableAudioBufferList, nil) { flags, time, count, bus, data in
+            let buffers = UnsafeMutableAudioBufferListPointer(data)
+            for buffer in buffers {
+                buffer.mData!.assumingMemoryBound(to: Float.self).update(repeating: Float(bus + 1), count: Int(count))
+            }
+            if time.pointee.mSampleTime == 0 {
+                if bus == 1 { buffers[1].mDataByteSize = 0 }
+                return noErr
+            }
+            if bus == 1 { flags.pointee.insert(.unitRenderAction_OutputIsSilence) }
+            return bus == 0 ? kAudioUnitErr_NoConnection : noErr
+        }
+        XCTAssertEqual(result, noErr)
+        let channels = output.floatChannelData!
+        XCTAssertEqual(channels[0][0], 1024)
+        XCTAssertEqual(channels[1][255], 1)
+        XCTAssertEqual(channels[1][256], 0)
+    }
 }

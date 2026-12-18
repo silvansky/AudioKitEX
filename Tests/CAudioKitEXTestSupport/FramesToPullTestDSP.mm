@@ -58,3 +58,23 @@ AK_REGISTER_DSP(FramesToPullTestDSP, akFramesToPullTestDSPCode)
 AK_REGISTER_DSP(ShortPullTestDSP, akShortPullTestDSPCode)
 AK_REGISTER_DSP(NoInputTestDSP, akNoInputTestDSPCode)
 AK_REGISTER_DSP(InPlaceMixerTestDSP, akInPlaceMixerTestDSPCode)
+
+const char *const akVariableInputTestDSPCode = "vrin";
+
+struct VariableInputTestDSP : FramesToPullTestDSP {
+    VariableInputTestDSP() : FramesToPullTestDSP(2) {}
+
+    AUAudioFrameCount maximumInputFrames(AUAudioFrameCount output) const override {
+        return output * 2;
+    }
+
+    void process(FrameRange range) override {
+        for (auto i : range) {
+            outputSample(0, i) = pulledFrameCount;
+            outputSample(1, i) = 2 * i + 1 < pulledFrameCount
+                ? inputSample(0, 2 * i) + input2Sample(1, 2 * i + 1) : 0;
+        }
+    }
+};
+
+AK_REGISTER_DSP(VariableInputTestDSP, akVariableInputTestDSPCode)
