@@ -16,6 +16,7 @@ AUInternalRenderBlock internalRenderBlockDSP(DSPRef pDSP);
 
 size_t inputBusCountDSP(DSPRef pDSP);
 bool canProcessInPlaceDSP(DSPRef pDSP);
+AUAudioFrameCount maximumInputFramesDSP(DSPRef pDSP, AUAudioFrameCount maximumOutputFrames);
 
 void setBufferDSP(DSPRef pDSP, AudioBufferList* buffer, size_t busIndex);
 void allocateRenderResourcesDSP(DSPRef pDSP, uint32_t channelCount, double sampleRate, AUAudioFrameCount maxFramesToRender);
@@ -85,6 +86,18 @@ struct DSPBase {
 
 private:
 
+    AUAudioFrameCount inputCapacity = 0;
+    std::atomic<bool> resetInputTime{true};
+    bool inputTimeValid = false;
+    double nextOutputTime = 0;
+    double nextInputTime = 0;
+    double ticksPerFrame = 0;
+
+    void pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
+                           const AudioTimeStamp& timestamp,
+                           AUAudioFrameCount outputFrames,
+                           AUAudioFrameCount inputFrames);
+
     std::vector<std::vector<AudioBuffer>> allocatedInputBuffers;
     std::unique_ptr<float[]> outputStorage;
     std::unique_ptr<AudioBufferList, decltype(&std::free)> inPlaceInput{nullptr, std::free};
@@ -96,7 +109,7 @@ protected:
     AUAudioFrameCount maximumFramesToRender = 0;
 
     /// Usable frames per input bus for this render cycle, including silence on pull failure.
-    /// Capped at maximumFramesToRender and zero when no pull ran.
+    /// Capped at the allocated input capacity and zero when no pull ran.
     AUAudioFrameCount pulledFrameCount = 0;
 
     bool isInitialized = false;
@@ -157,6 +170,12 @@ public:
     AUAudioFrameCount getMaximumFramesToRender() const { return maximumFramesToRender; }
     size_t getInputBusCount() const { return inputBufferLists.size(); }
 
+    /// Non-in-place DSPs can reserve more input than output before init().
+    /// Returning a larger capacity opts into sequential pulls bounded by maximumOutputFrames.
+    virtual AUAudioFrameCount maximumInputFrames(AUAudioFrameCount maximumOutputFrames) const {
+        return maximumOutputFrames;
+    }
+
     /// Active processing only. Bypass pulls the full output count for the entire callback.
     virtual AUAudioFrameCount framesToPull(AUAudioFrameCount requestedOutputFrameCount) { return requestedOutputFrameCount; };
 
@@ -169,8 +188,8 @@ public:
     /// Uses the ParameterAddress as a key
     virtual float getParameter(AUParameterAddress address);
 
-    /// Get the DSP into initialized state
-    virtual void reset() {}
+    /// Variable-rate DSPs overriding reset must call DSPBase::reset() to reanchor input time.
+    virtual void reset() { resetInputTime = true; }
 
     /// Common for oscillators
     virtual void setWavetable(const float* table, size_t length, int index) {}

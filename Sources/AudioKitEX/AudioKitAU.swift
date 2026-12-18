@@ -30,10 +30,15 @@ open class AudioKitAU: AUAudioUnit {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FormatNotSupported))
         }
         let inPlace = canProcessInPlace && inputBusArray.count == 1
+        let inputCapacity = maximumInputFramesDSP(dsp, maximumFramesToRender)
+        guard inputCapacity >= maximumFramesToRender, inputCapacity <= UInt32.max / UInt32(MemoryLayout<Float>.stride) else {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_TooManyFramesToProcess))
+        }
         let buffers = try (inPlace ? [] : inputBusArray).map { bus in
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: bus.format, frameCapacity: maximumFramesToRender) else {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: bus.format, frameCapacity: inputCapacity) else {
                 throw NSError(domain: NSOSStatusErrorDomain, code: Int(kAudioUnitErr_FailedInitialization))
             }
+            buffer.frameLength = inputCapacity
             return buffer
         }
 

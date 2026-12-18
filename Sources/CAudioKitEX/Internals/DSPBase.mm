@@ -3,6 +3,7 @@
 #import "DSPBase.h"
 #import "ParameterRamper.h"
 #import <algorithm>
+#import <mach/mach_time.h>
 #import <map>
 #import <string>
 
@@ -19,6 +20,11 @@ size_t inputBusCountDSP(DSPRef pDSP)
 bool canProcessInPlaceDSP(DSPRef pDSP)
 {
     return pDSP->bCanProcessInPlace;
+}
+
+AUAudioFrameCount maximumInputFramesDSP(DSPRef pDSP, AUAudioFrameCount maximumOutputFrames)
+{
+    return pDSP->bCanProcessInPlace ? maximumOutputFrames : pDSP->maximumInputFrames(maximumOutputFrames);
 }
 
 void setBufferDSP(DSPRef pDSP, AudioBufferList* buffer, size_t busIndex)
@@ -120,6 +126,57 @@ void DSPBase::pullInput(AURenderPullInputBlock __unsafe_unretained pullInputBloc
     }
 }
 
+void DSPBase::pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
+                                const AudioTimeStamp& timestamp,
+                                AUAudioFrameCount outputFrames,
+                                AUAudioFrameCount inputFrames)
+{
+    const bool valid = timestamp.mFlags & kAudioTimeStampSampleTimeValid;
+    if (valid) {
+        if (!inputTimeValid || nextOutputTime != timestamp.mSampleTime) nextInputTime = timestamp.mSampleTime;
+        nextOutputTime = timestamp.mSampleTime + outputFrames;
+    }
+    inputTimeValid = valid;
+
+    for (AUAudioFrameCount offset = 0; offset < inputFrames;) {
+        const auto count = std::min(maximumFramesToRender, inputFrames - offset);
+        const UInt32 bytes = count * sizeof(float);
+        auto time = timestamp;
+        if (valid) time.mSampleTime = nextInputTime + offset;
+        if (time.mFlags & kAudioTimeStampHostTimeValid) {
+            time.mHostTime += UInt64(double(offset) * outputFrames / inputFrames * ticksPerFrame);
+        }
+        for (size_t bus = 0; bus < inputBufferLists.size(); ++bus) {
+            auto input = inputBufferLists[bus];
+            const auto& storage = allocatedInputBuffers[bus];
+            for (size_t ch = 0; ch < storage.size(); ++ch) {
+                auto& buffer = input->mBuffers[ch];
+                buffer.mData = static_cast<float *>(storage[ch].mData) + offset;
+                buffer.mDataByteSize = bytes;
+            }
+
+            AudioUnitRenderActionFlags flags = 0;
+            const bool supplied = pull && pull(&flags, &time, count, bus, input) == noErr &&
+                                  !(flags & kAudioUnitRenderAction_OutputIsSilence);
+            // Upstream may reuse borrowed storage on the very next pull.
+            for (size_t ch = 0; ch < storage.size(); ++ch) {
+                auto& buffer = input->mBuffers[ch];
+                auto target = static_cast<float *>(storage[ch].mData) + offset;
+                if (!supplied || ch >= input->mNumberBuffers || !buffer.mData || buffer.mDataByteSize < bytes) {
+                    memset(target, 0, bytes);
+                } else if (target != buffer.mData) {
+                    memmove(target, buffer.mData, bytes);
+                }
+                buffer = storage[ch];
+                buffer.mDataByteSize = inputFrames * sizeof(float);
+            }
+            input->mNumberBuffers = UInt32(storage.size());
+        }
+        offset += count;
+    }
+    if (valid && pull) nextInputTime += inputFrames;
+}
+
 AUInternalRenderBlock DSPBase::internalRenderBlock()
 {
     return ^AUAudioUnitStatus(
@@ -136,7 +193,7 @@ AUInternalRenderBlock DSPBase::internalRenderBlock()
 
         pulledFrameCount = 0;
         if (frameCount > maximumFramesToRender) return kAudioUnitErr_TooManyFramesToProcess;
-        if (!outputStorage) return kAudioUnitErr_Uninitialized;
+        if (!outputStorage || inputCapacity < maximumFramesToRender) return kAudioUnitErr_Uninitialized;
         if (outputData->mNumberBuffers != static_cast<UInt32>(channelCount)) return kAudioUnitErr_FormatNotSupported;
         for (size_t i = 0; i < inputBufferLists.size(); ++i) {
             if (!inputBufferLists[i]) return kAudioUnitErr_Uninitialized;
@@ -154,12 +211,18 @@ AUInternalRenderBlock DSPBase::internalRenderBlock()
             }
         }
 
+        const bool variableInput = inputCapacity > maximumFramesToRender;
+        if (variableInput && resetInputTime.exchange(false)) inputTimeValid = false;
         const auto requested = bypass ? frameCount : framesToPull(frameCount);
         assert(!(bCanProcessInPlace && requested != frameCount) && "In-place processing requires equal frame counts");
 
-        const auto inputFrameCount = bCanProcessInPlace ? frameCount : std::min(requested, maximumFramesToRender);
-        for (size_t i = 0; i < inputBufferLists.size(); ++i) {
-            pullInput(pullInputBlock, timestamp, inputFrameCount, i);
+        const auto inputFrameCount = bCanProcessInPlace ? frameCount : std::min(requested, inputCapacity);
+        if (variableInput) {
+            pullVariableInput(pullInputBlock, *timestamp, frameCount, inputFrameCount);
+        } else {
+            for (size_t i = 0; i < inputBufferLists.size(); ++i) {
+                pullInput(pullInputBlock, timestamp, inputFrameCount, i);
+            }
         }
         if (pullInputBlock && !inputBufferLists.empty()) pulledFrameCount = inputFrameCount;
 
@@ -201,6 +264,19 @@ void DSPBase::init(int channelCount, double sampleRate)
 {
     this->channelCount = channelCount;
     this->sampleRate = sampleRate;
+    inputCapacity = maximumInputFramesDSP(this, maximumFramesToRender);
+    if (inputCapacity > maximumFramesToRender) {
+        for (const auto& bus : allocatedInputBuffers) {
+            for (const auto& buffer : bus) {
+                const AUAudioFrameCount capacity = buffer.mData ? buffer.mDataByteSize / sizeof(float) : 0;
+                inputCapacity = std::min(inputCapacity, capacity);
+            }
+        }
+        mach_timebase_info_data_t timebase;
+        mach_timebase_info(&timebase);
+        ticksPerFrame = 1e9 * timebase.denom / timebase.numer / sampleRate;
+        inputTimeValid = false;
+    }
     outputStorage = std::make_unique<float[]>(size_t(channelCount) * maximumFramesToRender);
     if (bCanProcessInPlace && inputBufferLists.size() == 1 &&
         (!inputBufferLists[0] || inputBufferLists[0] == inPlaceInput.get())) {
