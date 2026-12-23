@@ -144,18 +144,24 @@ void DSPBase::pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
                                 AUAudioFrameCount outputFrames,
                                 AUAudioFrameCount inputFrames)
 {
-    const bool valid = timestamp.mFlags & kAudioTimeStampSampleTimeValid;
-    if (valid) {
-        if (!inputTimeValid || nextOutputTime != timestamp.mSampleTime) nextInputTime = timestamp.mSampleTime;
-        nextOutputTime = timestamp.mSampleTime + outputFrames;
+    // Like AVAudioUnitVarispeed, seeks shift input by the scaled jump; reanchoring makes AVAudioPlayerNode replay or skip.
+    if (timestamp.mFlags & kAudioTimeStampSampleTimeValid) {
+        if (!inputTimeValid) {
+            nextInputTime = timestamp.mSampleTime;
+        } else if (outputFrames) {
+            nextInputTime += (timestamp.mSampleTime - nextOutputTime) * inputFrames / outputFrames;
+        }
+        nextOutputTime = timestamp.mSampleTime;
+        inputTimeValid = true;
     }
-    inputTimeValid = valid;
+    nextOutputTime += outputFrames;
 
     for (AUAudioFrameCount offset = 0; offset < inputFrames;) {
         const auto count = std::min(maximumFramesToRender, inputFrames - offset);
         const UInt32 bytes = count * sizeof(float);
         auto time = timestamp;
-        if (valid) time.mSampleTime = nextInputTime + offset;
+        time.mSampleTime = (inputTimeValid ? nextInputTime : timestamp.mSampleTime) + offset;
+        if (inputTimeValid) time.mFlags |= kAudioTimeStampSampleTimeValid;
         if (offset) {
             time.mFlags &= ~(kAudioTimeStampWordClockTimeValid | kAudioTimeStampSMPTETimeValid);
             if (time.mFlags & kAudioTimeStampHostTimeValid) {
@@ -191,7 +197,7 @@ void DSPBase::pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
         }
         offset += count;
     }
-    if (valid && pull) nextInputTime += inputFrames;
+    if (inputTimeValid && pull) nextInputTime += inputFrames;
 }
 
 AUInternalRenderBlock DSPBase::internalRenderBlock()

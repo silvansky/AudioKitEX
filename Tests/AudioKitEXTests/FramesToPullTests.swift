@@ -307,19 +307,19 @@ class FramesToPullTests: XCTestCase {
         }
     }
 
-    func testVariableInputReanchorsAfterResetSeekAndMissingSampleTime() throws {
+    func testVariableInputReanchorsOnResetAndScalesSeeks() throws {
         let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
         let output = buffer(au, frames: 100, value: -1)
         var times = [Double]()
         var flags = AudioUnitRenderActionFlags()
         var timestamp = AudioTimeStamp()
-        timestamp.mFlags = .sampleTimeValid
-        for start: Double? in [0, 100, 200, 300, 400, 900, nil, 1000] {
+        for start: Double? in [0, 100, 200, 300, 400, 900, nil, 1100] {
             timestamp.mSampleTime = start ?? 0
             timestamp.mFlags = start == nil ? [] : .sampleTimeValid
             au.shouldBypassEffect = start == 100
             let result = au.internalRenderBlock(&flags, &timestamp, 100, 0, output.mutableAudioBufferList, nil) { flags, time, _, bus, _ in
                 if bus == 0 {
+                    XCTAssertTrue(time.pointee.mFlags.contains(.sampleTimeValid))
                     times.append(time.pointee.mSampleTime)
                     if times.count == 3 { au.reset() }
                 }
@@ -328,7 +328,7 @@ class FramesToPullTests: XCTestCase {
             }
             XCTAssertEqual(result, noErr)
         }
-        XCTAssertEqual(times, [0, 200, 300, 300, 500, 900, 0, 1000])
+        XCTAssertEqual(times, [0, 200, 300, 300, 500, 1500, 1700, 1900])
     }
 
     func testVariableInputCapacityFollowsShortestRegisteredStorage() throws {
