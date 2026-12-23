@@ -94,6 +94,19 @@ void DSPBase::setBuffer(AudioBufferList* buffer, size_t busIndex)
     inputBufferLists[busIndex] = buffer;
     if (!buffer) return;
     allocatedInputBuffers[busIndex].assign(buffer->mBuffers, buffer->mBuffers + buffer->mNumberBuffers);
+    if (isInitialized) updateInputCapacity();
+}
+
+void DSPBase::updateInputCapacity()
+{
+    inputCapacity = maximumInputFramesDSP(this, maximumFramesToRender);
+    if (inputCapacity <= maximumFramesToRender) return;
+    for (const auto& bus : allocatedInputBuffers) {
+        for (const auto& buffer : bus) {
+            const AUAudioFrameCount capacity = buffer.mData ? buffer.mDataByteSize / sizeof(float) : 0;
+            inputCapacity = std::min(inputCapacity, capacity);
+        }
+    }
 }
 
 void DSPBase::pullInput(AURenderPullInputBlock __unsafe_unretained pullInputBlock,
@@ -131,20 +144,30 @@ void DSPBase::pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
                                 AUAudioFrameCount outputFrames,
                                 AUAudioFrameCount inputFrames)
 {
-    const bool valid = timestamp.mFlags & kAudioTimeStampSampleTimeValid;
-    if (valid) {
-        if (!inputTimeValid || nextOutputTime != timestamp.mSampleTime) nextInputTime = timestamp.mSampleTime;
-        nextOutputTime = timestamp.mSampleTime + outputFrames;
+    // Like AVAudioUnitVarispeed, seeks shift input by the scaled jump; reanchoring makes AVAudioPlayerNode replay or skip.
+    if (timestamp.mFlags & kAudioTimeStampSampleTimeValid) {
+        if (!inputTimeValid) {
+            nextInputTime = timestamp.mSampleTime;
+        } else if (outputFrames) {
+            nextInputTime += (timestamp.mSampleTime - nextOutputTime) * inputFrames / outputFrames;
+        }
+        nextOutputTime = timestamp.mSampleTime;
+        inputTimeValid = true;
     }
-    inputTimeValid = valid;
+    nextOutputTime += outputFrames;
 
     for (AUAudioFrameCount offset = 0; offset < inputFrames;) {
         const auto count = std::min(maximumFramesToRender, inputFrames - offset);
         const UInt32 bytes = count * sizeof(float);
         auto time = timestamp;
-        if (valid) time.mSampleTime = nextInputTime + offset;
-        if (time.mFlags & kAudioTimeStampHostTimeValid) {
-            time.mHostTime += UInt64(double(offset) * outputFrames / inputFrames * ticksPerFrame);
+        time.mSampleTime = (inputTimeValid ? nextInputTime : timestamp.mSampleTime) + offset;
+        if (inputTimeValid) time.mFlags |= kAudioTimeStampSampleTimeValid;
+        if (offset) {
+            time.mFlags &= ~(kAudioTimeStampWordClockTimeValid | kAudioTimeStampSMPTETimeValid);
+            if (time.mFlags & kAudioTimeStampHostTimeValid) {
+                const double rate = time.mFlags & kAudioTimeStampRateScalarValid ? time.mRateScalar : 1;
+                time.mHostTime += UInt64(double(offset) * outputFrames / inputFrames * ticksPerFrame * rate);
+            }
         }
         for (size_t bus = 0; bus < inputBufferLists.size(); ++bus) {
             auto input = inputBufferLists[bus];
@@ -174,7 +197,7 @@ void DSPBase::pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
         }
         offset += count;
     }
-    if (valid && pull) nextInputTime += inputFrames;
+    if (inputTimeValid && pull) nextInputTime += inputFrames;
 }
 
 AUInternalRenderBlock DSPBase::internalRenderBlock()
@@ -264,14 +287,8 @@ void DSPBase::init(int channelCount, double sampleRate)
 {
     this->channelCount = channelCount;
     this->sampleRate = sampleRate;
-    inputCapacity = maximumInputFramesDSP(this, maximumFramesToRender);
+    updateInputCapacity();
     if (inputCapacity > maximumFramesToRender) {
-        for (const auto& bus : allocatedInputBuffers) {
-            for (const auto& buffer : bus) {
-                const AUAudioFrameCount capacity = buffer.mData ? buffer.mDataByteSize / sizeof(float) : 0;
-                inputCapacity = std::min(inputCapacity, capacity);
-            }
-        }
         mach_timebase_info_data_t timebase;
         mach_timebase_info(&timebase);
         ticksPerFrame = 1e9 * timebase.denom / timebase.numer / sampleRate;

@@ -264,16 +264,21 @@ class FramesToPullTests: XCTestCase {
         let borrowed = buffer(au, frames: maximumFrames, value: -1)
         var times = [[Double](), [Double]()]
         var hosts = [[UInt64](), [UInt64]()]
+        var wordClocks = [[Bool](), [Bool]()]
         var counts = [[AUAudioFrameCount](), [AUAudioFrameCount]()]
         var timestamp = AudioTimeStamp()
-        timestamp.mFlags = [.sampleTimeValid, .hostTimeValid]
+        timestamp.mFlags = [.sampleTimeValid, .hostTimeValid, .rateScalarValid, .wordClockTimeValid]
         timestamp.mSampleTime = 100
         timestamp.mHostTime = 1000
+        timestamp.mRateScalar = 2
         var flags = AudioUnitRenderActionFlags()
+        let capacity = maximumFrames
         let pull: AURenderPullInputBlock = { _, time, count, bus, data in
             times[bus].append(time.pointee.mSampleTime)
             hosts[bus].append(time.pointee.mHostTime)
+            wordClocks[bus].append(time.pointee.mFlags.contains(.wordClockTimeValid))
             counts[bus].append(count)
+            guard count <= capacity else { return kAudioUnitErr_TooManyFramesToProcess }
             let buffers = UnsafeMutableAudioBufferListPointer(data)
             for channel in buffers.indices {
                 XCTAssertEqual(buffers[channel].mDataByteSize, count * 4)
@@ -293,27 +298,28 @@ class FramesToPullTests: XCTestCase {
             timestamp.mSampleTime += 300
             timestamp.mHostTime += 1_000_000
         }
-        let offset = AVAudioTime.hostTime(forSeconds: 256 / output.format.sampleRate)
+        let offset = AVAudioTime.hostTime(forSeconds: 2 * 256 / output.format.sampleRate)
         for bus in 0 ..< 2 {
             XCTAssertEqual(counts[bus], [512, 88, 512, 88])
             XCTAssertEqual(times[bus], [100, 612, 700, 1212])
             XCTAssertEqual(hosts[bus], [1000, 1000 + offset, 1_001_000, 1_001_000 + offset])
+            XCTAssertEqual(wordClocks[bus], [true, false, true, false])
         }
     }
 
-    func testVariableInputReanchorsAfterResetSeekAndMissingSampleTime() throws {
+    func testVariableInputReanchorsOnResetAndScalesSeeks() throws {
         let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
         let output = buffer(au, frames: 100, value: -1)
         var times = [Double]()
         var flags = AudioUnitRenderActionFlags()
         var timestamp = AudioTimeStamp()
-        timestamp.mFlags = .sampleTimeValid
         for start: Double? in [0, 100, 200, 300, 400, 900, nil, 1100] {
             timestamp.mSampleTime = start ?? 0
             timestamp.mFlags = start == nil ? [] : .sampleTimeValid
             au.shouldBypassEffect = start == 100
             let result = au.internalRenderBlock(&flags, &timestamp, 100, 0, output.mutableAudioBufferList, nil) { flags, time, _, bus, _ in
                 if bus == 0 {
+                    XCTAssertTrue(time.pointee.mFlags.contains(.sampleTimeValid))
                     times.append(time.pointee.mSampleTime)
                     if times.count == 3 { au.reset() }
                 }
@@ -322,7 +328,41 @@ class FramesToPullTests: XCTestCase {
             }
             XCTAssertEqual(result, noErr)
         }
-        XCTAssertEqual(times, [0, 200, 300, 300, 500, 900, 0, 1100])
+        XCTAssertEqual(times, [0, 200, 300, 300, 500, 1500, 1700, 1900])
+    }
+
+    func testVariableInputCapacityFollowsShortestRegisteredStorage() throws {
+        let code = AudioComponentDescription(mixer: String(cString: akVariableInputTestDSPCode)).componentSubType
+        let dsp = try XCTUnwrap(akCreateDSP(code))
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2))
+        let inputs = try (0 ..< 3).map { _ in
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 2 * maximumFrames))
+            buffer.frameLength = 2 * maximumFrames
+            return buffer
+        }
+        inputs[2].frameLength = maximumFrames
+        setBufferDSP(dsp, inputs[0].mutableAudioBufferList, 0)
+        setBufferDSP(dsp, inputs[1].mutableAudioBufferList, 1)
+        allocateRenderResourcesDSP(dsp, 2, 44100, maximumFrames)
+        defer {
+            deallocateRenderResourcesDSP(dsp)
+            deleteDSP(dsp)
+        }
+        setBufferDSP(dsp, inputs[2].mutableAudioBufferList, 1)
+        let block = try XCTUnwrap(internalRenderBlockDSP(dsp))
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maximumFrames))
+        output.frameLength = 300
+        var counts: [AUAudioFrameCount] = []
+        var timestamp = AudioTimeStamp()
+        var flags = AudioUnitRenderActionFlags()
+        let status = withExtendedLifetime(inputs) {
+            block(&flags, &timestamp, 300, 0, output.mutableAudioBufferList, nil) { _, _, count, _, _ in
+                counts.append(count)
+                return noErr
+            }
+        }
+        XCTAssertEqual(status, noErr)
+        XCTAssertEqual(counts, [512, 512])
     }
 
     func testVariableInputSilencesOnlyInvalidChunks() throws {
