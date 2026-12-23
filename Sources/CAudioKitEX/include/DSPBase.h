@@ -93,6 +93,7 @@ private:
     double nextInputTime = 0;
     double ticksPerFrame = 0;
 
+    void updateInputCapacity();
     void pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
                            const AudioTimeStamp& timestamp,
                            AUAudioFrameCount outputFrames,

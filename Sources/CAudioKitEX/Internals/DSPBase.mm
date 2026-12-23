@@ -94,6 +94,19 @@ void DSPBase::setBuffer(AudioBufferList* buffer, size_t busIndex)
     inputBufferLists[busIndex] = buffer;
     if (!buffer) return;
     allocatedInputBuffers[busIndex].assign(buffer->mBuffers, buffer->mBuffers + buffer->mNumberBuffers);
+    if (isInitialized) updateInputCapacity();
+}
+
+void DSPBase::updateInputCapacity()
+{
+    inputCapacity = maximumInputFramesDSP(this, maximumFramesToRender);
+    if (inputCapacity <= maximumFramesToRender) return;
+    for (const auto& bus : allocatedInputBuffers) {
+        for (const auto& buffer : bus) {
+            const AUAudioFrameCount capacity = buffer.mData ? buffer.mDataByteSize / sizeof(float) : 0;
+            inputCapacity = std::min(inputCapacity, capacity);
+        }
+    }
 }
 
 void DSPBase::pullInput(AURenderPullInputBlock __unsafe_unretained pullInputBlock,
@@ -143,8 +156,12 @@ void DSPBase::pullVariableInput(AURenderPullInputBlock __unsafe_unretained pull,
         const UInt32 bytes = count * sizeof(float);
         auto time = timestamp;
         if (valid) time.mSampleTime = nextInputTime + offset;
-        if (time.mFlags & kAudioTimeStampHostTimeValid) {
-            time.mHostTime += UInt64(double(offset) * outputFrames / inputFrames * ticksPerFrame);
+        if (offset) {
+            time.mFlags &= ~(kAudioTimeStampWordClockTimeValid | kAudioTimeStampSMPTETimeValid);
+            if (time.mFlags & kAudioTimeStampHostTimeValid) {
+                const double rate = time.mFlags & kAudioTimeStampRateScalarValid ? time.mRateScalar : 1;
+                time.mHostTime += UInt64(double(offset) * outputFrames / inputFrames * ticksPerFrame * rate);
+            }
         }
         for (size_t bus = 0; bus < inputBufferLists.size(); ++bus) {
             auto input = inputBufferLists[bus];
@@ -264,14 +281,8 @@ void DSPBase::init(int channelCount, double sampleRate)
 {
     this->channelCount = channelCount;
     this->sampleRate = sampleRate;
-    inputCapacity = maximumInputFramesDSP(this, maximumFramesToRender);
+    updateInputCapacity();
     if (inputCapacity > maximumFramesToRender) {
-        for (const auto& bus : allocatedInputBuffers) {
-            for (const auto& buffer : bus) {
-                const AUAudioFrameCount capacity = buffer.mData ? buffer.mDataByteSize / sizeof(float) : 0;
-                inputCapacity = std::min(inputCapacity, capacity);
-            }
-        }
         mach_timebase_info_data_t timebase;
         mach_timebase_info(&timebase);
         ticksPerFrame = 1e9 * timebase.denom / timebase.numer / sampleRate;
