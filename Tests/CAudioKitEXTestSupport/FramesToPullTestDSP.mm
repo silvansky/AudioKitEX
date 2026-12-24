@@ -64,6 +64,17 @@ const char *const akVariableInputTestDSPCode = "vrin";
 struct VariableInputTestDSP : FramesToPullTestDSP {
     VariableInputTestDSP() : FramesToPullTestDSP(2) {}
 
+    AKInputPreparation preparation{};
+
+    void prepareInput(AUAudioFrameCount frames, double time, bool bypass, bool reset) override {
+        preparation = {preparation.calls + 1, frames, time, bypass, reset, false};
+    }
+
+    AUAudioFrameCount framesToPull(AUAudioFrameCount frames) override {
+        preparation.sized = true;
+        return FramesToPullTestDSP::framesToPull(frames);
+    }
+
     AUAudioFrameCount maximumInputFrames(AUAudioFrameCount output) const override {
         return output * 2;
     }
@@ -76,5 +87,9 @@ struct VariableInputTestDSP : FramesToPullTestDSP {
         }
     }
 };
+
+AKInputPreparation akVariableInputPreparation(DSPRef dsp) {
+    return static_cast<VariableInputTestDSP *>(dsp)->preparation;
+}
 
 AK_REGISTER_DSP(VariableInputTestDSP, akVariableInputTestDSPCode)

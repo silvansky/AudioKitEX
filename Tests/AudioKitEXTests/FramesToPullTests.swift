@@ -327,8 +327,60 @@ class FramesToPullTests: XCTestCase {
                 return noErr
             }
             XCTAssertEqual(result, noErr)
+            let preparation = akVariableInputPreparation(au.dsp)
+            XCTAssertEqual(Int(preparation.calls), times.count)
+            XCTAssertEqual(preparation.outputFrames, 100)
+            XCTAssertEqual(preparation.sampleTime, start ?? 0)
+            XCTAssertEqual(preparation.bypass, start == 100)
+            XCTAssertEqual(preparation.reset, start == 300)
+            XCTAssertEqual(preparation.sized, start != 100)
         }
         XCTAssertEqual(times, [0, 200, 300, 300, 500, 1500, 1700, 1900])
+    }
+
+    func testRejectedRenderLeavesResetPendingAcrossRestart() throws {
+        let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
+        au.shouldBypassEffect = true
+        au.reset()
+        au.shouldBypassEffect = false
+        _ = render(au, frameCount: maximumFrames + 1, expectedStatus: kAudioUnitErr_TooManyFramesToProcess)
+        XCTAssertEqual(akVariableInputPreparation(au.dsp).calls, 0)
+
+        let result = render(au, frameCount: 100)
+        XCTAssertEqual(result.pullFrameCounts, [200, 200])
+        XCTAssertTrue(akVariableInputPreparation(au.dsp).reset)
+    }
+
+    func testResetDuringPullReanchorsAndPreparesOnNextBypassedRender() throws {
+        let au = try makeAU(.init(mixer: String(cString: akVariableInputTestDSPCode)))
+        let output = buffer(au, frames: 100, value: -1)
+        var timestamp = AudioTimeStamp()
+        timestamp.mFlags = .sampleTimeValid
+        var flags = AudioUnitRenderActionFlags()
+        var times = [Double]()
+        for start in [0.0, 100, 200] {
+            timestamp.mSampleTime = start
+            let result = au.internalRenderBlock(&flags, &timestamp, 100, 0, output.mutableAudioBufferList, nil) { flags, time, count, bus, _ in
+                if bus == 0 {
+                    times.append(time.pointee.mSampleTime)
+                    if start == 0 {
+                        au.reset()
+                        au.shouldBypassEffect = true
+                    } else if start == 100 {
+                        au.shouldBypassEffect = false
+                    }
+                }
+                XCTAssertEqual(count, start == 100 ? 100 : 200)
+                flags.pointee.insert(.unitRenderAction_OutputIsSilence)
+                return noErr
+            }
+            XCTAssertEqual(result, noErr)
+            let preparation = akVariableInputPreparation(au.dsp)
+            XCTAssertEqual(Int(preparation.calls), times.count)
+            XCTAssertEqual(preparation.bypass, start == 100)
+            XCTAssertEqual(preparation.reset, start == 100)
+        }
+        XCTAssertEqual(times, [0, 100, 200])
     }
 
     func testVariableInputCapacityFollowsShortestRegisteredStorage() throws {
@@ -348,6 +400,7 @@ class FramesToPullTests: XCTestCase {
             deallocateRenderResourcesDSP(dsp)
             deleteDSP(dsp)
         }
+        resetDSP(dsp)
         setBufferDSP(dsp, inputs[2].mutableAudioBufferList, 1)
         let block = try XCTUnwrap(internalRenderBlockDSP(dsp))
         let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: maximumFrames))
@@ -363,6 +416,7 @@ class FramesToPullTests: XCTestCase {
         }
         XCTAssertEqual(status, noErr)
         XCTAssertEqual(counts, [512, 512])
+        XCTAssertTrue(akVariableInputPreparation(dsp).reset)
     }
 
     func testVariableInputSilencesOnlyInvalidChunks() throws {

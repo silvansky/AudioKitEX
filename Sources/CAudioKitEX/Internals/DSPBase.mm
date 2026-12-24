@@ -60,12 +60,12 @@ AUValue getParameterValueDSP(DSPRef pDSP, AUParameterAddress address)
 
 void setBypassDSP(DSPRef pDSP, bool bypass)
 {
-    pDSP->isStarted = !bypass;
+    pDSP->setBypassed(bypass);
 }
 
 bool getBypassDSP(DSPRef pDSP)
 {
-    return !pDSP->isStarted;
+    return pDSP->isBypassed();
 }
 
 void setWavetableDSP(DSPRef pDSP, const float* table, size_t length, int index)
@@ -223,7 +223,9 @@ AUInternalRenderBlock DSPBase::internalRenderBlock()
             if (allocatedInputBuffers[i].size() != outputData->mNumberBuffers) return kAudioUnitErr_FormatNotSupported;
         }
 
-        const bool bypass = !isStarted.load();
+        const auto state = takePlaybackState();
+        const bool bypass = state & bypassed;
+        const bool shouldReset = state & resetPending;
         outputBufferList = outputData;
         for (size_t channel = 0; channel < outputData->mNumberBuffers; ++channel) {
             auto& output = outputData->mBuffers[channel];
@@ -235,7 +237,8 @@ AUInternalRenderBlock DSPBase::internalRenderBlock()
         }
 
         const bool variableInput = inputCapacity > maximumFramesToRender;
-        if (variableInput && resetInputTime.exchange(false)) inputTimeValid = false;
+        if (shouldReset) inputTimeValid = false;
+        prepareInput(frameCount, timestamp->mSampleTime, bypass, shouldReset);
         const auto requested = bypass ? frameCount : framesToPull(frameCount);
         assert(!(bCanProcessInPlace && requested != frameCount) && "In-place processing requires equal frame counts");
 
