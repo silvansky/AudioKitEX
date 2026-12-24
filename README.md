@@ -24,3 +24,8 @@ See the [AudioKit Cookbook](https://github.com/AudioKit/Cookbook/) for examples.
 
 Install with Swift Package Manager.
 
+## Migrating custom DSP kernels
+
+Rebuild C++ consumers together because the layout and virtual methods of `DSPBase` have changed. Replace direct reads of `isStarted` with `!isBypassed()` and writes with `setBypassed(!started)`. The C and Swift bypass APIs are unchanged.
+
+Keep `framesToPull` for active input sizing. To clear buffered audio together with the input clock, call `DSPBase::reset()` from any reset override and handle the reset flag in `prepareInput(outputFrames, sampleTime, bypass, reset)`. This hook runs once per validated render before sizing, even during bypass. Its sample time is the original output timestamp in frames. Reset requests after the playback snapshot remain pending for the next render.

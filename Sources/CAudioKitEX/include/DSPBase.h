@@ -86,8 +86,18 @@ struct DSPBase {
 
 private:
 
+    static_assert(ATOMIC_INT_LOCK_FREE == 2, "Render state must be lock-free");
+    static constexpr unsigned bypassed = 1;
+    static constexpr unsigned resetPending = 2;
+    std::atomic<unsigned> playback{0};
+
+    unsigned takePlaybackState() {
+        const auto state = playback.load();
+        // Bypass may change after the load. Use the snapshot that consumes the reset.
+        return (state & resetPending) ? playback.fetch_and(~resetPending) : state;
+    }
+
     AUAudioFrameCount inputCapacity = 0;
-    std::atomic<bool> resetInputTime{true};
     bool inputTimeValid = false;
     double nextOutputTime = 0;
     double nextInputTime = 0;
@@ -143,6 +153,10 @@ protected:
 
     void cloneFirstChannel(FrameRange range);
 
+    /// Called once per validated render before sizing, including bypass and zero input.
+    /// Apply pending resets here on the render thread, before inspecting buffered audio.
+    virtual void prepareInput(AUAudioFrameCount outputFrames, double sampleTime, bool bypass, bool reset) {}
+
     /// Pulls into the selected bus, restoring writable storage before substituting silence on error.
     void pullInput(AURenderPullInputBlock __unsafe_unretained pullInputBlock,
                    const AudioTimeStamp *timestamp,
@@ -160,7 +174,12 @@ public:
 
     const bool bCanProcessInPlace;
 
-    std::atomic<bool> isStarted{true};
+    void setBypassed(bool bypass) {
+        if (bypass) playback.fetch_or(bypassed);
+        else playback.fetch_and(~bypassed);
+    }
+
+    bool isBypassed() const { return playback.load() & bypassed; }
     
     void setBuffer(AudioBufferList* buffer, size_t busIndex);
 
@@ -189,8 +208,8 @@ public:
     /// Uses the ParameterAddress as a key
     virtual float getParameter(AUParameterAddress address);
 
-    /// Variable-rate DSPs overriding reset must call DSPBase::reset() to reanchor input time.
-    virtual void reset() { resetInputTime = true; }
+    /// Overrides must call DSPBase::reset() to reanchor input time and notify prepareInput together.
+    virtual void reset() { playback.fetch_or(resetPending); }
 
     /// Common for oscillators
     virtual void setWavetable(const float* table, size_t length, int index) {}

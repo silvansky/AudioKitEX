@@ -16,4 +16,16 @@ extern const char *const akInPlaceMixerTestDSPCode;
 
 extern const char *const akVariableInputTestDSPCode;
 
+typedef struct {
+    unsigned calls;
+    unsigned outputFrames;
+    double sampleTime;
+    bool bypass;
+    bool reset;
+    bool sized;
+} AKInputPreparation;
+
+struct DSPBase;
+AKInputPreparation akVariableInputPreparation(struct DSPBase *dsp);
+
 CF_EXTERN_C_END
